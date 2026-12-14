@@ -10,6 +10,8 @@ namespace Soenneker.OpenApi.Converters.Meta.Internal;
 
 internal sealed partial class Conversion
 {
+    private readonly Dictionary<JsonArray, HashSet<string>> _unionReferences = new();
+
     private void AddOperation(string nodeName, JsonObject api)
     {
         string method = RequiredString(api, "method", nodeName).ToLowerInvariant();
@@ -107,15 +109,17 @@ internal sealed partial class Conversion
             var bodySchema = new JsonObject { ["type"] = "object", ["properties"] = bodyProperties };
             if (required.Count > 0) bodySchema["required"] = required;
             var encoding = new JsonObject();
-            foreach ((string name, JsonNode? schema) in bodyProperties.ToArray())
+            for (int i = 0; i < bodyProperties.Count; i++)
             {
+                (string name, JsonNode? schema) = bodyProperties.GetAt(i);
                 if (!IsComplex((JsonObject)schema!)) continue;
                 if (file) encoding[name] = new JsonObject { ["contentType"] = "application/json" };
                 else
                 {
                     // OpenAPI ignores contentType for URL-encoded bodies. Model the actual JSON string on the wire.
+                    bodyProperties[name] = null;
                     bodyProperties[name] = new JsonObject { ["type"] = "string", ["description"] = "A JSON-encoded value.",
-                        ["contentMediaType"] = "application/json", ["contentSchema"] = schema!.DeepClone() };
+                        ["contentMediaType"] = "application/json", ["contentSchema"] = schema };
                 }
             }
             var media = new JsonObject { ["schema"] = bodySchema };
@@ -143,11 +147,36 @@ internal sealed partial class Conversion
         return name;
     }
 
-    private static void MergeOperation(JsonObject target, JsonObject source)
+    private void MergeOperation(JsonObject target, JsonObject source)
     {
-        foreach (string property in new[] { "tags", "x-meta-operations" })
-            foreach (JsonNode? item in (JsonArray)source[property]!)
-                if (!((JsonArray)target[property]!).Any(x => JsonNode.DeepEquals(x, item))) ((JsonArray)target[property]!).Add(item!.DeepClone());
+        // Run visits each node once. Contributions from the same node are contiguous for this operation.
+        JsonArray tags = target["tags"]!.AsArray();
+        JsonArray definitions = target["x-meta-operations"]!.AsArray();
+        JsonArray incoming = source["x-meta-operations"]!.AsArray();
+        JsonObject definition = incoming[0]!.AsObject();
+        string? node = Text(definition, "node");
+        bool duplicate = false;
+        if (tags[^1]!.GetValue<string>() != node)
+            tags.Add((JsonNode?)node);
+        else
+        {
+            for (int i = definitions.Count - 1; i >= 0; i--)
+            {
+                JsonObject prior = definitions[i]!.AsObject();
+                if (Text(prior, "node") != node) break;
+                if (JsonNode.DeepEquals(prior, definition))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if (!duplicate)
+        {
+            incoming.RemoveAt(0);
+            definitions.Add((JsonNode)definition);
+        }
+
         var targetParams = (JsonArray)target["parameters"]!;
         var sourceParams = (JsonArray)source["parameters"]!;
         foreach (JsonObject parameter in targetParams.Cast<JsonObject>())
@@ -165,17 +194,18 @@ internal sealed partial class Conversion
             else
             {
                 existing["required"] = (existing["required"]?.GetValue<bool>() ?? false) && (parameter["required"]?.GetValue<bool>() ?? false);
-                JsonObject union = Union(ParameterSchema(existing), ParameterSchema(parameter));
-                if (existing.ContainsKey("content") || parameter.ContainsKey("content"))
+                JsonObject incomingSchema = ParameterSchema(parameter);
+                if (!existing.ContainsKey("content") && parameter.ContainsKey("content"))
                 {
+                    JsonObject schema = ParameterSchema(existing);
                     existing.Remove("schema");
-                    existing["content"] = new JsonObject { ["application/json"] = new JsonObject { ["schema"] = union } };
+                    existing["content"] = new JsonObject { ["application/json"] = new JsonObject { ["schema"] = schema } };
                 }
-                else existing["schema"] = union;
+                Union(ParameterSchema(existing), incomingSchema);
             }
         }
         JsonNode targetMedia = target["responses"]!["200"]!["content"]!["application/json"]!;
-        targetMedia["schema"] = Union((JsonObject)targetMedia["schema"]!, (JsonObject)source["responses"]!["200"]!["content"]!["application/json"]!["schema"]!);
+        Union((JsonObject)targetMedia["schema"]!, (JsonObject)source["responses"]!["200"]!["content"]!["application/json"]!["schema"]!);
         if (target["requestBody"] is JsonObject targetBody && source["requestBody"] is JsonObject sourceBody)
         {
             targetBody["required"] = targetBody["required"]!.GetValue<bool>() && sourceBody["required"]!.GetValue<bool>();
@@ -183,7 +213,7 @@ internal sealed partial class Conversion
             {
                 if (targetBody["content"]![contentType] is JsonObject existingMedia)
                 {
-                    existingMedia["schema"] = Union((JsonObject)existingMedia["schema"]!, (JsonObject)media!["schema"]!);
+                    Union((JsonObject)existingMedia["schema"]!, (JsonObject)media!["schema"]!);
                     if (media!["encoding"] is JsonObject sourceEncoding)
                     {
                         if (existingMedia["encoding"] is not JsonObject) existingMedia["encoding"] = new JsonObject();
@@ -197,13 +227,48 @@ internal sealed partial class Conversion
 
     private static JsonObject ParameterSchema(JsonObject parameter) => (JsonObject)(parameter["schema"] ?? parameter["content"]!["application/json"]!["schema"]!);
 
-    private static JsonObject Union(JsonObject a, JsonObject b)
+    private void Union(JsonObject target, JsonObject incoming)
     {
-        if (JsonNode.DeepEquals(a, b)) return (JsonObject)a.DeepClone();
-        JsonArray values = a["anyOf"] is JsonArray alternatives ? (JsonArray)alternatives.DeepClone() : new JsonArray(a.DeepClone());
-        if (!values.Any(x => JsonNode.DeepEquals(x, b))) values.Add(b.DeepClone());
-        return new JsonObject { ["anyOf"] = values };
+        if (JsonNode.DeepEquals(target, incoming)) return;
+        JsonArray values;
+        if (target["anyOf"] is JsonArray alternatives)
+        {
+            if (target.Count != 1)
+            {
+                target.Clear();
+                target["anyOf"] = alternatives;
+            }
+            // A shared endpoint may have hundreds of distinct node references.
+            if (alternatives.Count >= 12 && SimpleReference(incoming) is string reference)
+            {
+                if (!_unionReferences.TryGetValue(alternatives, out HashSet<string>? references))
+                {
+                    references = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (JsonNode? choice in alternatives)
+                        if (SimpleReference(choice) is string existing)
+                            references.Add(existing);
+                    _unionReferences.Add(alternatives, references);
+                }
+                if (!references.Add(reference)) return;
+            }
+            else
+            {
+                foreach (JsonNode? choice in alternatives)
+                    if (JsonNode.DeepEquals(choice, incoming)) return;
+            }
+            values = alternatives;
+        }
+        else
+        {
+            values = new JsonArray(target.DeepClone());
+            target.Clear();
+            target["anyOf"] = values;
+        }
+        values.Add(incoming.DeepClone());
     }
+
+    private static string? SimpleReference(JsonNode? node) =>
+        node is JsonObject { Count: 1 } obj && obj["$ref"] is JsonValue value && value.TryGetValue(out string? reference) ? reference : null;
 
     private static void AddQuery(JsonArray parameters, string name, JsonObject schema)
     {

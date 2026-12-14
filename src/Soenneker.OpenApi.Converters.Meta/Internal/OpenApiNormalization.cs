@@ -51,7 +51,7 @@ internal static class OpenApiNormalization
                 {
                     var schema = property.Value!.AsObject();
                     var resolved = schema;
-                    if (schema["$ref"] is JsonValue reference && schemas[reference.GetValue<string>().Split('/')[^1]] is JsonObject definition) resolved = definition;
+                    if (schema["$ref"] is JsonValue reference && schemas[ReferenceName(reference)] is JsonObject definition) resolved = definition;
                     if (resolved["type"]?.GetValue<string>() is not ("string" or "integer" or "number" or "boolean"))
                         formProperties[property.Key] = new JsonObject { ["type"] = "string", ["contentMediaType"] = "application/json", ["contentSchema"] = schema.DeepClone() };
                 }
@@ -81,13 +81,19 @@ internal static class OpenApiNormalization
         }
     }
 
+    private static string ReferenceName(JsonValue reference)
+    {
+        string path = reference.GetValue<string>();
+        return path[(path.LastIndexOf('/') + 1)..];
+    }
+
     private static JsonObject MergeShape(JsonObject source, JsonObject schemas, int depth = 0)
     {
-        if (source["anyOf"] is not JsonArray variants) return (JsonObject)source.DeepClone();
+        if (source["anyOf"] is not JsonArray variants) return source;
         var choices = variants.Cast<JsonObject>().Select(variant =>
         {
             var value = MergeShape(variant, schemas, depth + 1);
-            if (value["$ref"] is JsonValue reference && schemas[reference.GetValue<string>().Split('/')[^1]] is JsonObject definition)
+            if (value["$ref"] is JsonValue reference && schemas[ReferenceName(reference)] is JsonObject definition)
                 return definition;
             return value;
         }).ToArray();
@@ -106,13 +112,23 @@ internal static class OpenApiNormalization
                     }
             result["properties"] = properties;
             result["additionalProperties"] = true;
-            var required = choices.Select(choice => (choice["required"] as JsonArray)?.Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal) ?? []).ToArray();
-            if (required.Length > 0)
+            HashSet<string>? common = null;
+            foreach (JsonObject choice in choices)
             {
-                var common = new HashSet<string>(required[0], StringComparer.Ordinal);
-                foreach (var set in required.Skip(1)) common.IntersectWith(set);
-                if (common.Count > 0) result["required"] = new JsonArray(common.Order(StringComparer.Ordinal).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
+                if (choice["required"] is not JsonArray { Count: > 0 } required)
+                {
+                    common = null;
+                    break;
+                }
+                if (common == null)
+                {
+                    common = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (JsonNode? name in required) common.Add(name!.GetValue<string>());
+                }
+                else common.IntersectWith(required.Select(x => x!.GetValue<string>()));
+                if (common.Count == 0) break;
             }
+            if (common is { Count: > 0 }) result["required"] = new JsonArray(common.Order(StringComparer.Ordinal).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
         }
         else if (choices.All(choice => choice["type"]?.GetValue<string>() == "array") && depth < 3)
         {
@@ -125,7 +141,11 @@ internal static class OpenApiNormalization
             if (type is not null && choices.All(choice => choice["type"]?.GetValue<string>() == type)) result["type"] = type;
         }
         // Preserve every original alternative without emitting non-serializable Kiota union wrappers.
-        if (depth == 0) result["x-meta-schema-variants"] = variants.DeepClone();
+        if (depth == 0)
+        {
+            source.Remove("anyOf");
+            result["x-meta-schema-variants"] = variants;
+        }
         return result;
     }
     internal static void PruneSchemas(JsonObject document)
@@ -154,8 +174,11 @@ internal static class OpenApiNormalization
             if (!schemas.ContainsKey(name)) throw new InvalidOperationException($"Unresolved schema reference: {name}");
             Visit(schemas[name]);
         }
-        foreach (string name in schemas.Select(x => x.Key).ToArray())
-            if (!keep.Contains(name)) schemas.Remove(name);
+        if (keep.Count == schemas.Count) return;
+        var entries = schemas.ToArray();
+        schemas.Clear();
+        foreach ((string name, JsonNode? schema) in entries)
+            if (keep.Contains(name)) schemas.Add(name, schema);
     }
 
 }

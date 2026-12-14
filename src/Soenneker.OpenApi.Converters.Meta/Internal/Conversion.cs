@@ -58,10 +58,16 @@ internal sealed partial class Conversion(MetaOpenApiConverterOptions options, Ca
             cancellationToken.ThrowIfCancellationRequested();
             if (_nodes.ContainsKey(name)) throw new FormatException($"Schema name collision: '{name}'.");
             var distinct = new JsonArray();
+            HashSet<string>? strings = null;
             foreach (JsonNode? value in (JsonArray)definition["values"]!)
             {
                 if (value is not JsonValue) throw new FormatException($"Enum '{name}' must contain scalar values.");
-                if (!distinct.Any(x => JsonNode.DeepEquals(x, value))) distinct.Add(value.DeepClone());
+                if (value.GetValueKind() == JsonValueKind.String)
+                {
+                    if ((strings ??= new HashSet<string>(StringComparer.Ordinal)).Add(value.GetValue<string>()))
+                        distinct.Add(value.DeepClone());
+                }
+                else if (!distinct.Any(x => JsonNode.DeepEquals(x, value))) distinct.Add(value.DeepClone());
             }
             var schema = new JsonObject();
             if (distinct.Count > 0)
