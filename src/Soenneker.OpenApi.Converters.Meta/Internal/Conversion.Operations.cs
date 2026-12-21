@@ -23,7 +23,8 @@ internal sealed partial class Conversion
         if (path.Contains('?') || path.Contains('#')) throw new FormatException($"Invalid endpoint path '{path}'.");
         string key = $"{nodeName} {method.ToUpperInvariant()} {endpoint}".TrimEnd();
         var parameters = new JsonArray();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        JsonArray apiParameters = Array(api, "params");
+        var seen = new HashSet<string>(apiParameters.Count, StringComparer.Ordinal);
         foreach (ValueMatch match in Regex.EnumerateMatches(path, @"\{([^{}]+)\}"))
         {
             string name = path.Substring(match.Index + 1, match.Length - 2);
@@ -37,7 +38,6 @@ internal sealed partial class Conversion
         JsonObject? bodyProperties = bodyMethod ? new JsonObject() : null;
         JsonArray? required = null;
         bool file = false;
-        JsonArray apiParameters = Array(api, "params");
         foreach (JsonNode? paramNode in apiParameters)
         {
             JsonObject param = Object(paramNode, key);
@@ -184,7 +184,7 @@ internal sealed partial class Conversion
         var targetParams = (JsonArray)target["parameters"]!;
         var sourceParams = (JsonArray)source["parameters"]!;
         var targetIndex = new Dictionary<(string?, string?), JsonObject>(targetParams.Count);
-        var incomingQueries = new HashSet<string?>(StringComparer.Ordinal);
+        var incomingQueries = new HashSet<string?>(sourceParams.Count, StringComparer.Ordinal);
         foreach (JsonNode? item in sourceParams)
         {
             JsonObject parameter = item!.AsObject();
