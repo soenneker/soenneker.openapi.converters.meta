@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -24,17 +23,22 @@ internal sealed partial class Conversion
         if (path.Contains('?') || path.Contains('#')) throw new FormatException($"Invalid endpoint path '{path}'.");
         string key = $"{nodeName} {method.ToUpperInvariant()} {endpoint}".TrimEnd();
         var parameters = new JsonArray();
-        foreach (Match match in Regex.Matches(path, @"\{([^{}]+)\}"))
-            if (!parameters.Any(x => Text((JsonObject)x!, "name") == match.Groups[1].Value))
-                parameters.Add((System.Text.Json.Nodes.JsonNode?)new JsonObject { ["name"] = match.Groups[1].Value, ["in"] = "path", ["required"] = true,
-                    ["schema"] = new JsonObject { ["type"] = "string" } });
-
-        bool bodyMethod = method is "post" or "put" or "patch";
-        var bodyProperties = new JsonObject();
-        var required = new JsonArray();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ValueMatch match in Regex.EnumerateMatches(path, @"\{([^{}]+)\}"))
+        {
+            string name = path.Substring(match.Index + 1, match.Length - 2);
+            if (seen.Add(name))
+                parameters.Add((JsonNode?)new JsonObject { ["name"] = name, ["in"] = "path", ["required"] = true,
+                    ["schema"] = new JsonObject { ["type"] = "string" } });
+        }
+
+        seen.Clear();
+        bool bodyMethod = method is "post" or "put" or "patch";
+        JsonObject? bodyProperties = bodyMethod ? new JsonObject() : null;
+        JsonArray? required = null;
         bool file = false;
-        foreach (JsonNode? paramNode in Array(api, "params"))
+        JsonArray apiParameters = Array(api, "params");
+        foreach (JsonNode? paramNode in apiParameters)
         {
             JsonObject param = Object(paramNode, key);
             string name = RequiredString(param, "name", key);
@@ -42,10 +46,10 @@ internal sealed partial class Conversion
             string type = RequiredString(param, "type", key);
             JsonObject schema = Type(type);
             bool isRequired = param["required"]?.GetValue<bool>() ?? false;
-            if (bodyMethod)
+            if (bodyProperties != null)
             {
                 bodyProperties[name] = schema;
-                if (isRequired) required.Add((System.Text.Json.Nodes.JsonNode?)name);
+                if (isRequired) (required ??= new JsonArray()).Add((System.Text.Json.Nodes.JsonNode?)name);
                 file |= type == "file";
             }
             else
@@ -59,12 +63,12 @@ internal sealed partial class Conversion
         }
         if (method == "get")
         {
-            AddQuery(parameters, "fields", new JsonObject { ["type"] = "string" });
+            if (!seen.Contains("fields")) AddQuery(parameters, "fields", new JsonObject { ["type"] = "string" });
             if (endpoint.Length > 0 && basePath is null)
             {
-                AddQuery(parameters, "limit", new JsonObject { ["type"] = "integer", ["minimum"] = 1 });
-                AddQuery(parameters, "after", new JsonObject { ["type"] = "string" });
-                AddQuery(parameters, "before", new JsonObject { ["type"] = "string" });
+                if (!seen.Contains("limit")) AddQuery(parameters, "limit", new JsonObject { ["type"] = "integer", ["minimum"] = 1 });
+                if (!seen.Contains("after")) AddQuery(parameters, "after", new JsonObject { ["type"] = "string" });
+                if (!seen.Contains("before")) AddQuery(parameters, "before", new JsonObject { ["type"] = "string" });
             }
         }
 
@@ -96,7 +100,7 @@ internal sealed partial class Conversion
             ["operationId"] = OperationId(method, path),
             ["tags"] = new JsonArray(nodeName), ["parameters"] = parameters,
             ["x-meta-operations"] = new JsonArray(new JsonObject { ["node"] = nodeName, ["name"] = Text(api, "name"), ["method"] = method, ["endpoint"] = endpoint, ["basePath"] = basePath,
-                ["returnType"] = returnType, ["parameters"] = Array(api, "params").DeepClone() }),
+                ["returnType"] = returnType, ["parameters"] = apiParameters.DeepClone() }),
             ["responses"] = new JsonObject
             {
                 ["200"] = new JsonObject { ["description"] = "Successful response", ["content"] = new JsonObject { ["application/json"] = new JsonObject { ["schema"] = response } } },
@@ -104,10 +108,10 @@ internal sealed partial class Conversion
                 { ["type"] = "object", ["properties"] = new JsonObject { ["error"] = new JsonObject { ["type"] = "object", ["additionalProperties"] = true } } } } } }
             }
         };
-        if (bodyMethod)
+        if (bodyProperties != null)
         {
             var bodySchema = new JsonObject { ["type"] = "object", ["properties"] = bodyProperties };
-            if (required.Count > 0) bodySchema["required"] = required;
+            if (required != null) bodySchema["required"] = required;
             var encoding = new JsonObject();
             for (int i = 0; i < bodyProperties.Count; i++)
             {
@@ -124,7 +128,7 @@ internal sealed partial class Conversion
             }
             var media = new JsonObject { ["schema"] = bodySchema };
             if (encoding.Count > 0) media["encoding"] = encoding;
-            operation["requestBody"] = new JsonObject { ["required"] = required.Count > 0, ["content"] = new JsonObject
+            operation["requestBody"] = new JsonObject { ["required"] = required != null, ["content"] = new JsonObject
                 { [file ? "multipart/form-data" : "application/x-www-form-urlencoded"] = media } };
         }
 
@@ -179,17 +183,36 @@ internal sealed partial class Conversion
 
         var targetParams = (JsonArray)target["parameters"]!;
         var sourceParams = (JsonArray)source["parameters"]!;
-        foreach (JsonObject parameter in targetParams.Cast<JsonObject>())
-            if (Text(parameter, "in") == "query" && !sourceParams.Any(x => Text((JsonObject)x!, "name") == Text(parameter, "name") && Text((JsonObject)x!, "in") == "query"))
-                parameter["required"] = false;
-        foreach (JsonObject parameter in sourceParams.Cast<JsonObject>())
+        var targetIndex = new Dictionary<(string?, string?), JsonObject>(targetParams.Count);
+        var incomingQueries = new HashSet<string?>(StringComparer.Ordinal);
+        foreach (JsonNode? item in sourceParams)
         {
-            JsonObject? existing = targetParams.Cast<JsonObject>().FirstOrDefault(x => Text(x, "name") == Text(parameter, "name") && Text(x, "in") == Text(parameter, "in"));
+            JsonObject parameter = item!.AsObject();
+            if (Text(parameter, "in") == "query")
+                incomingQueries.Add(Text(parameter, "name"));
+        }
+
+        foreach (JsonNode? item in targetParams)
+        {
+            JsonObject parameter = item!.AsObject();
+            string? name = Text(parameter, "name");
+            string? location = Text(parameter, "in");
+            targetIndex.TryAdd((name, location), parameter);
+            if (location == "query" && !incomingQueries.Contains(name))
+                parameter["required"] = false;
+        }
+
+        foreach (JsonNode? item in sourceParams)
+        {
+            JsonObject parameter = item!.AsObject();
+            var key = (Text(parameter, "name"), Text(parameter, "in"));
+            targetIndex.TryGetValue(key, out JsonObject? existing);
             if (existing is null)
             {
                 var copy = (JsonObject)parameter.DeepClone();
                 if (Text(copy, "in") == "query") copy["required"] = false;
                 targetParams.Add((System.Text.Json.Nodes.JsonNode?)copy);
+                targetIndex.Add(key, copy);
             }
             else
             {
@@ -272,7 +295,6 @@ internal sealed partial class Conversion
 
     private static void AddQuery(JsonArray parameters, string name, JsonObject schema)
     {
-        if (!parameters.Any(x => Text((JsonObject)x!, "name") == name && Text((JsonObject)x!, "in") == "query"))
-            parameters.Add((System.Text.Json.Nodes.JsonNode?)new JsonObject { ["name"] = name, ["in"] = "query", ["schema"] = schema });
+        parameters.Add((System.Text.Json.Nodes.JsonNode?)new JsonObject { ["name"] = name, ["in"] = "query", ["schema"] = schema });
     }
 }
