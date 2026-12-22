@@ -31,6 +31,24 @@ public sealed class MetaOpenApiConverterTests
     };
 
     [Test]
+    public void PreservesOperationNamesAcrossCollisions()
+    {
+        var specs = new Dictionary<string, string>
+        {
+            ["Page"] = """
+            {"fields":[],"apis":[
+                {"method":"GET","endpoint":"//a--b/","return":"Page","params":[]},
+                {"method":"GET","endpoint":"a_b","return":"Page","params":[]}]}
+            """
+        };
+        JsonNode paths = _converter.Convert(specs, Options).Document["paths"]!;
+        string first = paths["/{id}/a--b"]!["get"]!["operationId"]!.GetValue<string>();
+        string second = paths["/{id}/a_b"]!["get"]!["operationId"]!.GetValue<string>();
+        Check(first == "get_id_a_b", "Collapsed separators");
+        Check(second.StartsWith(first + "_", StringComparison.Ordinal) && second.Length == first.Length + 65, "Collision suffix");
+    }
+
+    [Test]
     public void ConvertsTypesAndPublishingIntoValidOpenApi()
     {
         MetaOpenApiConversionResult result = _converter.Convert(Specs(), Options);

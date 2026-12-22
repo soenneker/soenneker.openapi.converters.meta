@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -13,17 +15,29 @@ internal sealed partial class Conversion
 
     private void AddOperation(string nodeName, JsonObject api)
     {
-        string method = RequiredString(api, "method", nodeName).ToLowerInvariant();
+        string method = RequiredString(api, "method", nodeName) switch
+        {
+            "GET" => "get",
+            "POST" => "post",
+            "PUT" => "put",
+            "DELETE" => "delete",
+            "PATCH" => "patch",
+            "HEAD" => "head",
+            "OPTIONS" => "options",
+            string other => other.ToLowerInvariant()
+        };
         if (method is not ("get" or "post" or "put" or "patch" or "delete" or "head" or "options"))
             throw new FormatException($"Unsupported HTTP method '{method}' in '{nodeName}'.");
         string endpoint = Text(api, "endpoint") ?? "";
         string? basePath = Text(api, "basePath");
-        string path = "/" + (basePath is null ? "{id}" : basePath.Trim('/'));
-        if (endpoint.Length > 0) path += "/" + endpoint.Trim('/');
+        string path = BuildPath(basePath, endpoint);
         if (path.Contains('?') || path.Contains('#')) throw new FormatException($"Invalid endpoint path '{path}'.");
-        string key = $"{nodeName} {method.ToUpperInvariant()} {endpoint}".TrimEnd();
         var parameters = new JsonArray();
         JsonArray apiParameters = Array(api, "params");
+        bool hasOverrides = options.ResponseSchemaOverrides.Count != 0;
+        string key = apiParameters.Count == 0 && !hasOverrides
+            ? string.Empty
+            : $"{nodeName} {method.ToUpperInvariant()} {endpoint}".TrimEnd();
         var seen = new HashSet<string>(apiParameters.Count, StringComparer.Ordinal);
         foreach (ValueMatch match in Regex.EnumerateMatches(path, @"\{([^{}]+)\}"))
         {
@@ -74,7 +88,7 @@ internal sealed partial class Conversion
 
         string returnType = Text(api, "return") ?? "Object";
         JsonObject response;
-        if (options.ResponseSchemaOverrides.TryGetValue(key, out JsonObject? responseOverride)) response = (JsonObject)responseOverride.DeepClone();
+        if (hasOverrides && options.ResponseSchemaOverrides.TryGetValue(key, out JsonObject? responseOverride)) response = (JsonObject)responseOverride.DeepClone();
         else if (method == "get")
         {
             response = Type(returnType);
@@ -141,14 +155,74 @@ internal sealed partial class Conversion
         else pathItem[method] = operation;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static string BuildPath(string? basePath, string endpoint)
+    {
+        if (basePath == null)
+        {
+            if (endpoint.Length == 0)
+                return "/{id}";
+            if (endpoint[0] != '/' && endpoint[^1] != '/')
+                return "/{id}/" + endpoint;
+            return string.Concat("/{id}/", endpoint.AsSpan().Trim('/'));
+        }
+
+        ReadOnlySpan<char> root = basePath.AsSpan().Trim('/');
+        return endpoint.Length == 0 ? string.Concat("/", root) : string.Concat("/", root, "/", endpoint.AsSpan().Trim('/'));
+    }
+
     private string OperationId(string method, string path)
     {
-        string name = method + "_" + Regex.Replace(path, @"[^a-zA-Z0-9]+", "_").Trim('_');
-        string identity = method + " " + path;
-        if (_operationIds.TryGetValue(name, out string? existing) && existing != identity)
+        string name = OperationName(method, path);
+        // The validated method already prefixes every key. Only the original path can distinguish collisions.
+        ref string? existing = ref CollectionsMarshal.GetValueRefOrAddDefault(_operationIds, name, out bool found);
+        if (!found)
+            existing = path;
+        else if (existing != path)
+        {
+            string identity = method + " " + path;
             name += "_" + System.Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
-        _operationIds[name] = identity;
+            _operationIds[name] = path;
+        }
         return name;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static string OperationName(string method, string path)
+    {
+        int length = 0;
+        bool separator = false;
+        foreach (char c in path)
+        {
+            if (char.IsAsciiLetterOrDigit(c))
+            {
+                length += separator ? 2 : 1;
+                separator = false;
+            }
+            else
+                separator = length != 0;
+        }
+
+        return string.Create(method.Length + 1 + length, (method, path), [MethodImpl(MethodImplOptions.AggressiveOptimization)] static (target, state) =>
+        {
+            state.method.CopyTo(target);
+            int index = state.method.Length;
+            target[index++] = '_';
+            bool pending = false;
+            foreach (char c in state.path)
+            {
+                if (!char.IsAsciiLetterOrDigit(c))
+                {
+                    pending = index > state.method.Length + 1;
+                    continue;
+                }
+
+                if (pending)
+                    target[index++] = '_';
+                target[index++] = c;
+                pending = false;
+            }
+        });
     }
 
     private void MergeOperation(JsonObject target, JsonObject source)
