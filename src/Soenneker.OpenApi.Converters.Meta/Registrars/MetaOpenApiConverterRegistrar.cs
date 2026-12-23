@@ -1,3 +1,4 @@
+using Soenneker.Utils.File.Registrars;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Soenneker.OpenApi.Converters.Meta.Abstract;
@@ -14,6 +15,7 @@ public static class MetaOpenApiConverterRegistrar
     /// </summary>
     public static IServiceCollection AddMetaOpenApiConverterAsSingleton(this IServiceCollection services)
     {
+        services.AddFileUtilAsSingleton();
         services.TryAddSingleton<IMetaOpenApiConverter, MetaOpenApiConverter>();
 
         return services;
@@ -24,6 +26,7 @@ public static class MetaOpenApiConverterRegistrar
     /// </summary>
     public static IServiceCollection AddMetaOpenApiConverterAsScoped(this IServiceCollection services)
     {
+        services.AddFileUtilAsScoped();
         services.TryAddScoped<IMetaOpenApiConverter, MetaOpenApiConverter>();
 
         return services;

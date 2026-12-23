@@ -1,3 +1,8 @@
+using Soenneker.Utils.Path;
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -12,6 +17,10 @@ namespace Soenneker.OpenApi.Converters.Meta.Tests;
 
 public sealed class MetaOpenApiConverterTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     private readonly MetaOpenApiConverter _converter = new();
     private static MetaOpenApiConverterOptions Options => new() { GraphApiVersion = "v25.0" };
 
@@ -174,20 +183,20 @@ public sealed class MetaOpenApiConverterTests
     {
         string root = Path.Combine(Path.GetTempPath(), "meta-converter-test-" + Guid.NewGuid().ToString("N"));
         string input = Path.Combine(root, "specs");
-        Directory.CreateDirectory(input);
+        await _directories.Create(input, cancellationToken: cancellationToken);
         try
         {
-            foreach ((string key, string value) in Specs()) await File.WriteAllTextAsync(Path.Combine(input, Path.GetFileNameWithoutExtension(key) + ".json"), value, cancellationToken: cancellationToken);
+            foreach ((string key, string value) in Specs()) await _files.Write(Path.Combine(input, Path.GetFileNameWithoutExtension(key) + ".json"), value, cancellationToken: cancellationToken);
             string output = Path.Combine(root, "output", "openapi.json");
             MetaOpenApiConversionResult result = await _converter.ConvertToFileAsync(input, output, Options, cancellationToken: cancellationToken);
-            Check(await File.ReadAllTextAsync(output, cancellationToken: cancellationToken) == result.ToJson(), "Output JSON round trip");
+            Check(await _files.Read(output, cancellationToken: cancellationToken) == result.ToJson(), "Output JSON round trip");
             Validate(result);
             try { await _converter.ConvertDirectoryAsync(input, Options, new CancellationToken(true)); throw new InvalidOperationException("Cancellation not honored"); }
             catch (OperationCanceledException) { }
             try { await _converter.ConvertToFileAsync(input, Path.Combine(input, "Page.json"), Options, cancellationToken: cancellationToken); throw new InvalidOperationException("Unsafe overwrite allowed"); }
             catch (ArgumentException) { }
         }
-        finally { Directory.Delete(root, true); }
+        finally { await _directories.Delete(root); }
     }
 
     private static void Validate(MetaOpenApiConversionResult result)
